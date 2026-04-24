@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    container_name: my-agent
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    command: bun --hot src/index.ts
+    restart: unless-stopped
+
+volumes:
+  node_modules:
