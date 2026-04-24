@@ -1,41 +1,21 @@
-import { serve } from "bun";
-import index from "./index.html";
+import { randomUUID } from "node:crypto";
+import { loadEnv } from "./config/env";
+import { startHttpServer } from "./interfaces/http/server";
+import { createMemoryUsersRepo } from "./modules/users/infrastructure/usersRepo.memory";
+import { createLogger } from "./shared/logger";
 
-const server = serve({
-  routes: {
-    // Serve index.html for all unmatched routes.
-    "/*": index,
+const env = loadEnv();
+const logger = createLogger(env.nodeEnv === "development" ? "debug" : "info");
 
-    "/api/hello": {
-      async GET(req) {
-        return Response.json({
-          message: "Hello, world!",
-          method: "GET",
-        });
-      },
-      async PUT(req) {
-        return Response.json({
-          message: "Hello, world!",
-          method: "PUT",
-        });
-      },
-    },
+const users = createMemoryUsersRepo();
 
-    "/api/hello/:name": async req => {
-      const name = req.params.name;
-      return Response.json({
-        message: `Hello, ${name}!`,
-      });
-    },
-  },
-
-  development: process.env.NODE_ENV !== "production" && {
-    // Enable browser hot reloading in development
-    hmr: true,
-
-    // Echo console logs from the browser to the server
-    console: true,
-  },
+const server = startHttpServer({
+  port: env.port,
+  isDev: env.nodeEnv !== "production",
+  logger,
+  users,
+  newId: randomUUID,
+  now: () => new Date(),
 });
 
-console.log(`🚀 Server running at ${server.url}`);
+logger.info("server started", { url: server.url.toString(), env: env.nodeEnv });

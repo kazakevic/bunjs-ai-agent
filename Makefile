@@ -1,4 +1,4 @@
-.PHONY: init start stop restart build logs bash shell install dev clean nuke test lint format add add-dev help
+.PHONY: init start stop restart build logs bash shell install dev clean nuke test lint format add add-dev cli migrate help
 
 init: ## Initialize the project (first time setup)
 	docker compose build
@@ -37,6 +37,12 @@ add: ## Add a package (usage: make add p=<package>)
 
 add-dev: ## Add a dev package (usage: make add-dev p=<package>)
 	docker compose run --rm --name my-agent-add-dev app bun add -d $(p)
+
+cli: ## Run a CLI command (usage: make cli args="create-user a@b.com Alice")
+	docker compose exec app bun src/interfaces/cli/index.ts $(args)
+
+migrate: ## Apply SQL migrations
+	docker compose exec app bun src/interfaces/cli/index.ts migrate
 
 test: ## Run tests
 	docker compose exec app bun test

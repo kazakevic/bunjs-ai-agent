@@ -1,0 +1,53 @@
+import { serve } from "bun";
+import index from "../../index.html";
+import type { UsersRepo } from "../../modules/users/ports/usersRepo";
+import type { Logger } from "../../shared/logger";
+import { healthController } from "./controllers/health";
+import { makeUsersController } from "./controllers/users";
+import { withErrors } from "./middleware/errorHandler";
+
+export type ServerDeps = {
+  port: number;
+  isDev: boolean;
+  logger: Logger;
+  users: UsersRepo;
+  newId: () => string;
+  now: () => Date;
+};
+
+export function startHttpServer(deps: ServerDeps) {
+  const wrap = <A extends unknown[]>(fn: (...a: A) => Promise<Response>) => withErrors(fn, deps.logger);
+  const usersCtrl = makeUsersController(deps);
+
+  return serve({
+    port: deps.port,
+    routes: {
+      "/*": index,
+
+      "/api/health": { GET: wrap(healthController.GET) },
+
+      "/api/users": {
+        GET: wrap(usersCtrl.collection.GET),
+        POST: wrap(usersCtrl.collection.POST),
+      },
+      "/api/users/:id": {
+        GET: wrap(usersCtrl.byId),
+      },
+
+      // Demo routes from the template — kept for now.
+      "/api/hello": {
+        async GET() {
+          return Response.json({ message: "Hello, world!", method: "GET" });
+        },
+        async PUT() {
+          return Response.json({ message: "Hello, world!", method: "PUT" });
+        },
+      },
+      "/api/hello/:name": async (req) => {
+        return Response.json({ message: `Hello, ${req.params.name}!` });
+      },
+    },
+
+    development: deps.isDev && { hmr: true, console: true },
+  });
+}
