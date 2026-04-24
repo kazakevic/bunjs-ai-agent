@@ -1,5 +1,5 @@
-import { createUser as createUserUseCase } from "../../../modules/users/application/createUser";
-import type { UsersRepo } from "../../../modules/users/ports/usersRepo";
+import { createUser as createUserUseCase } from "../../modules/users/application/createUser";
+import type { UsersRepo } from "../../modules/users/ports/usersRepo";
 
 export type CreateUserCliDeps = {
   users: UsersRepo;

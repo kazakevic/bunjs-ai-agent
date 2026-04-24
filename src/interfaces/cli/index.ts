@@ -3,8 +3,8 @@ import { loadEnv } from "../../config/env";
 import { createDb } from "../../db/client";
 import { createMemoryUsersRepo } from "../../modules/users/infrastructure/usersRepo.memory";
 import { createLogger } from "../../shared/logger";
-import { createUserCommand } from "./commands/createUser";
-import { migrateCommand } from "./commands/migrate";
+import { createUserCommand } from "./createUser";
+import { migrateCommand } from "./migrate";
 
 async function main() {
   const env = loadEnv();
