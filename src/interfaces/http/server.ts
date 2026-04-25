@@ -5,6 +5,11 @@ import type { Logger } from "../../shared/logger";
 import { healthController } from "./controllers/health";
 import { makeUsersController } from "./controllers/users";
 import { withErrors } from "./middleware/errorHandler";
+import {
+  makeAgentWsHandler,
+  newAgentWsData,
+  type AgentWsData,
+} from "./agentWs";
 
 export type ServerDeps = {
   port: number;
@@ -18,6 +23,7 @@ export type ServerDeps = {
 export function startHttpServer(deps: ServerDeps) {
   const wrap = <A extends unknown[]>(fn: (...a: A) => Promise<Response>) => withErrors(fn, deps.logger);
   const usersCtrl = makeUsersController(deps);
+  const agentWs = makeAgentWsHandler();
 
   return serve({
     port: deps.port,
@@ -34,6 +40,14 @@ export function startHttpServer(deps: ServerDeps) {
         GET: wrap(usersCtrl.byId),
       },
 
+      "/ws/agent": (req, server) => {
+        const ok = server.upgrade<AgentWsData>(req, {
+          data: newAgentWsData(),
+        });
+        if (ok) return undefined as unknown as Response;
+        return new Response("upgrade failed", { status: 400 });
+      },
+
       // Demo routes from the template — kept for now.
       "/api/hello": {
         async GET() {
@@ -47,6 +61,8 @@ export function startHttpServer(deps: ServerDeps) {
         return Response.json({ message: `Hello, ${req.params.name}!` });
       },
     },
+
+    websocket: agentWs,
 
     development: deps.isDev && { hmr: true, console: true },
   });

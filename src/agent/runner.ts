@@ -1,0 +1,196 @@
+import OpenAI from "openai";
+import { tools, runTool } from "./tools";
+
+const client = new OpenAI({
+  baseURL: "https://openrouter.ai/api/v1",
+  apiKey: process.env.OPENROUTER_API_KEY,
+});
+
+export const MODEL = process.env.AGENT_MODEL ?? "anthropic/claude-sonnet-4.5";
+export const MAX_STEPS = 10;
+export const MAX_DEPTH = 3;
+
+export type Messages = OpenAI.Chat.Completions.ChatCompletionMessageParam[];
+
+export type AgentEvent =
+  | { type: "cancelled"; depth: number }
+  | { type: "step_start"; step: number; depth: number; model: string }
+  | { type: "delta"; text: string; depth: number }
+  | {
+      type: "tool_call";
+      id: string;
+      name: string;
+      args: string;
+      depth: number;
+    }
+  | { type: "tool_result"; id: string; result: string; depth: number }
+  | { type: "subagent_start"; task: string; depth: number }
+  | { type: "subagent_end"; result: string; depth: number }
+  | { type: "assistant_done"; content: string; depth: number }
+  | { type: "usage"; usage: OpenAI.CompletionUsage; depth: number }
+  | { type: "final"; text: string }
+  | { type: "limit"; depth: number }
+  | { type: "error"; message: string };
+
+export type Emit = (e: AgentEvent) => void;
+
+export async function runAgent(opts: {
+  messages: Messages;
+  userPrompt: string;
+  emit: Emit;
+  depth?: number;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { messages, userPrompt, emit, signal } = opts;
+  const depth = opts.depth ?? 0;
+
+  messages.push({ role: "user", content: userPrompt });
+
+  for (let step = 1; step <= MAX_STEPS; step++) {
+    if (signal?.aborted) {
+      emit({ type: "cancelled", depth });
+      return "[cancelled]";
+    }
+    emit({ type: "step_start", step, depth, model: MODEL });
+
+    const stream = await client.chat.completions.create(
+      {
+        model: MODEL,
+        tools,
+        messages,
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+      { signal },
+    );
+
+    let content = "";
+    const toolCalls: { id: string; name: string; arguments: string }[] = [];
+    let usage: OpenAI.CompletionUsage | undefined;
+
+    try {
+    for await (const chunk of stream) {
+      if (signal?.aborted) {
+        stream.controller.abort();
+        emit({ type: "cancelled", depth });
+        return "[cancelled]";
+      }
+      if (chunk.usage) usage = chunk.usage;
+      const choice = chunk.choices[0];
+      if (!choice) continue;
+      const delta = choice.delta;
+
+      if (delta?.content) {
+        content += delta.content;
+        emit({ type: "delta", text: delta.content, depth });
+      }
+
+      for (const tcDelta of delta?.tool_calls ?? []) {
+        const i = tcDelta.index;
+        toolCalls[i] ??= { id: "", name: "", arguments: "" };
+        if (tcDelta.id) toolCalls[i].id = tcDelta.id;
+        if (tcDelta.function?.name) toolCalls[i].name += tcDelta.function.name;
+        if (tcDelta.function?.arguments)
+          toolCalls[i].arguments += tcDelta.function.arguments;
+      }
+      }
+    } catch (err) {
+      if (signal?.aborted || (err as Error).name === "AbortError") {
+        emit({ type: "cancelled", depth });
+        return "[cancelled]";
+      }
+      throw err;
+    }
+
+    if (usage) emit({ type: "usage", usage, depth });
+
+    const assembled: OpenAI.Chat.Completions.ChatCompletionMessage = {
+      role: "assistant",
+      content: content || null,
+      refusal: null,
+      tool_calls: toolCalls.length
+        ? toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function" as const,
+            function: { name: tc.name, arguments: tc.arguments },
+          }))
+        : undefined,
+    };
+
+    messages.push(assembled);
+    emit({ type: "assistant_done", content, depth });
+
+    if (!assembled.tool_calls || assembled.tool_calls.length === 0) {
+      if (depth === 0) emit({ type: "final", text: content });
+      return content;
+    }
+
+    for (const call of assembled.tool_calls) {
+      if (call.type !== "function") continue;
+      if (signal?.aborted) {
+        emit({ type: "cancelled", depth });
+        return "[cancelled]";
+      }
+      const args = JSON.parse(call.function.arguments || "{}");
+      emit({
+        type: "tool_call",
+        id: call.id,
+        name: call.function.name,
+        args: call.function.arguments,
+        depth,
+      });
+
+      let result: string;
+      if (call.function.name === "delegate") {
+        result = await runSubagent(
+          String(args.task ?? ""),
+          args.focus ? String(args.focus) : undefined,
+          depth,
+          emit,
+          signal,
+        );
+      } else {
+        result = await runTool(call.function.name, args);
+      }
+
+      emit({ type: "tool_result", id: call.id, result, depth });
+      messages.push({
+        role: "tool",
+        tool_call_id: call.id,
+        content: result,
+      });
+    }
+  }
+
+  emit({ type: "limit", depth });
+  return `[step limit ${MAX_STEPS} hit]`;
+}
+
+async function runSubagent(
+  task: string,
+  focus: string | undefined,
+  depth: number,
+  emit: Emit,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (depth >= MAX_DEPTH)
+    return `Error: max delegation depth (${MAX_DEPTH}) reached.`;
+
+  emit({ type: "subagent_start", task, depth: depth + 1 });
+
+  const subSystem = focus
+    ? `You are a focused subagent. ${focus}\nReturn a brief final answer; the parent agent will see only your final text.`
+    : `You are a focused subagent assisting a parent agent.\nDo only the task you're given. Return a brief final answer; the parent will see only your final text.`;
+
+  const subMessages: Messages = [{ role: "system", content: subSystem }];
+  const result = await runAgent({
+    messages: subMessages,
+    userPrompt: task,
+    emit,
+    depth: depth + 1,
+    signal,
+  });
+
+  emit({ type: "subagent_end", result, depth: depth + 1 });
+  return result;
+}

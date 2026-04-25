@@ -1,28 +1,12 @@
-import OpenAI from "openai";
-import { tools, runTool } from "./tools";
+import type OpenAI from "openai";
+import { runAgent, type AgentEvent, type Messages } from "./runner";
 import {
   loadSession,
   saveSession,
   clearSession,
   formatNotesForPrompt,
 } from "./memory";
-import {
-  logStepHeader,
-  logMessages,
-  logResponse,
-  logToolResult,
-  logFinal,
-  paint,
-  c,
-} from "./log";
-
-const client = new OpenAI({
-  baseURL: "https://openrouter.ai/api/v1",
-  apiKey: process.env.OPENROUTER_API_KEY,
-});
-
-const MODEL = process.env.AGENT_MODEL ?? "anthropic/claude-sonnet-4.5";
-const MAX_STEPS = 10;
+import { paint, c } from "./log";
 
 function buildSystemPrompt(notes: string) {
   return `You are a concise, friendly CLI assistant.
@@ -37,121 +21,102 @@ Long-term memory: use \`remember\` to save user preferences, identity, or import
 project facts that should survive across sessions. Use \`recall\` / \`list_memories\`
 when the user references something they told you before.
 
+Delegation: if a subtask is self-contained and would require many file reads or
+many tool calls, use \`delegate\` to spawn a subagent. The subagent has its own
+isolated context — give it everything it needs. You only see its final answer.
+Don't delegate trivial single-tool tasks; do those yourself.
+
 Current long-term memory:
 ${notes}
 
 When you answer, be brief — one or two sentences.`;
 }
 
-async function runTurn(
-  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
-  userPrompt: string,
-): Promise<string> {
-  messages.push({ role: "user", content: userPrompt });
-
-  for (let step = 1; step <= MAX_STEPS; step++) {
-    logStepHeader(step, MODEL);
-    logMessages(messages);
-
-    const stream = await client.chat.completions.create({
-      model: MODEL,
-      tools,
-      messages,
-      stream: true,
-      stream_options: { include_usage: true },
-    });
-
-    let content = "";
-    const toolCalls: {
-      id: string;
-      name: string;
-      arguments: string;
-    }[] = [];
-    let finishReason = "";
-    let usage: OpenAI.CompletionUsage | undefined;
-    let streamingStarted = false;
-
-    for await (const chunk of stream) {
-      if (chunk.usage) usage = chunk.usage;
-      const choice = chunk.choices[0];
-      if (!choice) continue;
-      const delta = choice.delta;
-
-      if (delta?.content) {
-        if (!streamingStarted) {
-          process.stdout.write(`  ${paint(c.magenta, "text:")} `);
-          streamingStarted = true;
-        }
-        process.stdout.write(delta.content);
-        content += delta.content;
-      }
-
-      for (const tcDelta of delta?.tool_calls ?? []) {
-        const i = tcDelta.index;
-        toolCalls[i] ??= { id: "", name: "", arguments: "" };
-        if (tcDelta.id) toolCalls[i].id = tcDelta.id;
-        if (tcDelta.function?.name) toolCalls[i].name += tcDelta.function.name;
-        if (tcDelta.function?.arguments)
-          toolCalls[i].arguments += tcDelta.function.arguments;
-      }
-
-      if (choice.finish_reason) finishReason = choice.finish_reason;
-    }
-
-    if (streamingStarted) process.stdout.write("\n");
-
-    const assembled: OpenAI.Chat.Completions.ChatCompletionMessage = {
-      role: "assistant",
-      content: content || null,
-      refusal: null,
-      tool_calls: toolCalls.length
-        ? toolCalls.map((tc) => ({
-            id: tc.id,
-            type: "function" as const,
-            function: { name: tc.name, arguments: tc.arguments },
-          }))
-        : undefined,
-    };
-
-    logResponse(assembled, finishReason, usage, { skipText: streamingStarted });
-
-    messages.push(assembled);
-
-    if (!assembled.tool_calls || assembled.tool_calls.length === 0) {
-      return content;
-    }
-
-    for (const call of assembled.tool_calls) {
-      if (call.type !== "function") continue;
-      const args = JSON.parse(call.function.arguments || "{}");
-      const result = await runTool(call.function.name, args);
-      logToolResult(result);
-      messages.push({
-        role: "tool",
-        tool_call_id: call.id,
-        content: result,
-      });
-    }
-  }
-
-  return paint(
-    c.red,
-    `[step limit ${MAX_STEPS} hit — stopping to prevent runaway loop]`,
-  );
+function indent(depth: number) {
+  return "  ".repeat(depth);
 }
 
-async function buildInitialMessages(resume: boolean) {
+let streaming = false;
+
+function makeCliEmit(): (e: AgentEvent) => void {
+  return (e) => {
+    const pad = indent(e.type === "subagent_start" ? e.depth - 1 : (e as any).depth ?? 0);
+
+    switch (e.type) {
+      case "step_start":
+        if (streaming) {
+          process.stdout.write("\n");
+          streaming = false;
+        }
+        console.log(
+          paint(
+            c.bold + c.blue,
+            `\n${pad}━━━ step ${e.step}${e.depth ? ` [d${e.depth}]` : ""} ━━━`,
+          ),
+        );
+        break;
+      case "delta":
+        if (!streaming) {
+          process.stdout.write(`${pad}${paint(c.magenta, "text: ")}`);
+          streaming = true;
+        }
+        process.stdout.write(e.text);
+        break;
+      case "assistant_done":
+        if (streaming) {
+          process.stdout.write("\n");
+          streaming = false;
+        }
+        break;
+      case "tool_call":
+        console.log(
+          `${pad}${paint(c.yellow, "tool_call:")} ${e.name}(${e.args})`,
+        );
+        break;
+      case "tool_result":
+        console.log(`${pad}${paint(c.green, "tool_result:")} ${e.result}`);
+        break;
+      case "subagent_start":
+        console.log(
+          paint(c.bold + c.magenta, `\n${pad}╔══ subagent (depth ${e.depth}) ══╗`),
+        );
+        break;
+      case "subagent_end":
+        console.log(
+          paint(c.bold + c.magenta, `${pad}╚══ subagent done ══╝\n`),
+        );
+        break;
+      case "usage":
+        console.log(
+          paint(
+            c.gray,
+            `${pad}  tokens: prompt=${e.usage.prompt_tokens} completion=${e.usage.completion_tokens} total=${e.usage.total_tokens}`,
+          ),
+        );
+        break;
+      case "limit":
+        console.log(paint(c.red, `${pad}[step limit hit]`));
+        break;
+      case "error":
+        console.log(paint(c.red, `error: ${e.message}`));
+        break;
+      case "final":
+        console.log(paint(c.bold + c.green, `\n═══ final ═══`));
+        console.log(e.text);
+        break;
+    }
+  };
+}
+
+async function buildInitialMessages(resume: boolean): Promise<Messages> {
   const notes = await formatNotesForPrompt();
   const systemMsg: OpenAI.Chat.Completions.ChatCompletionMessageParam = {
     role: "system",
     content: buildSystemPrompt(notes),
   };
-
   if (!resume) return [systemMsg];
 
   const saved = await loadSession();
-  // Saved sessions also start with a system message — replace it with a fresh
-  // one so newly-remembered notes show up.
   if (saved.length && saved[0].role === "system") {
     return [systemMsg, ...saved.slice(1)];
   }
@@ -160,6 +125,7 @@ async function buildInitialMessages(resume: boolean) {
 
 async function runCLI(initialPrompt: string | undefined, resume: boolean) {
   const messages = await buildInitialMessages(resume);
+  const emit = makeCliEmit();
 
   if (resume && messages.length > 1) {
     console.log(
@@ -168,17 +134,13 @@ async function runCLI(initialPrompt: string | undefined, resume: boolean) {
   }
 
   if (initialPrompt) {
-    const final = await runTurn(messages, initialPrompt);
-    logFinal(final);
+    await runAgent({ messages, userPrompt: initialPrompt, emit });
     await saveSession(messages);
     return;
   }
 
   console.log(
-    paint(
-      c.gray,
-      `REPL mode. Commands: /reset, /history, /quit. Ctrl+C also quits.`,
-    ),
+    paint(c.gray, `REPL mode. Commands: /reset, /history, /quit.`),
   );
   process.stdout.write(paint(c.cyan, "\n> "));
   for await (const line of console) {
@@ -201,14 +163,13 @@ async function runCLI(initialPrompt: string | undefined, resume: boolean) {
       process.stdout.write(paint(c.cyan, "\n> "));
       continue;
     }
-    const final = await runTurn(messages, input);
-    logFinal(final);
+    await runAgent({ messages, userPrompt: input, emit });
     await saveSession(messages);
     process.stdout.write(paint(c.cyan, "\n> "));
   }
 }
 
-const args = process.argv.slice(2);
-const resume = args.includes("--resume");
-const prompt = args.filter((a) => a !== "--resume").join(" ") || undefined;
+const argv = process.argv.slice(2);
+const resume = argv.includes("--resume");
+const prompt = argv.filter((a) => a !== "--resume").join(" ") || undefined;
 await runCLI(prompt, resume);
