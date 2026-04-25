@@ -1,4 +1,4 @@
-.PHONY: init start stop restart build logs bash shell install dev clean nuke test lint format add add-dev cli migrate help
+.PHONY: init start stop restart build logs bash shell install dev clean nuke test lint format add add-dev cli migrate agent help
 
 init: ## Initialize the project (first time setup)
 	docker compose build
@@ -43,6 +43,15 @@ cli: ## Run a CLI command (usage: make cli args="create-user a@b.com Alice")
 
 migrate: ## Apply SQL migrations
 	docker compose exec app bun src/interfaces/cli/index.ts migrate
+
+agent: ## Run the learning agent loop (usage: make agent args="What time is it in Tokyo?")
+	docker compose exec app bun src/agent/loop.ts "$(args)"
+
+agent-repl: ## Run the agent in interactive REPL mode
+	docker compose exec -it app bun src/agent/loop.ts
+
+agent-resume: ## Resume the saved session in REPL mode
+	docker compose exec -it app bun src/agent/loop.ts --resume
 
 test: ## Run tests
 	docker compose exec app bun test
