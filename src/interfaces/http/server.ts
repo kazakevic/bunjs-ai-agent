@@ -5,7 +5,11 @@ import type { Logger } from "../../shared/logger";
 import { healthController } from "./controllers/health";
 import { makeUsersController } from "./controllers/users";
 import { withErrors } from "./middleware/errorHandler";
-import { makeAgentWsHandler, type AgentWsData } from "./agentWs";
+import {
+  makeAgentWsHandler,
+  newAgentWsData,
+  type AgentWsData,
+} from "./agentWs";
 
 export type ServerDeps = {
   port: number;
@@ -38,7 +42,7 @@ export function startHttpServer(deps: ServerDeps) {
 
       "/ws/agent": (req, server) => {
         const ok = server.upgrade<AgentWsData>(req, {
-          data: { messages: [], busy: false },
+          data: newAgentWsData(),
         });
         if (ok) return undefined as unknown as Response;
         return new Response("upgrade failed", { status: 400 });

@@ -6,10 +6,16 @@ import {
 } from "../../agent/runner";
 import { formatNotesForPrompt } from "../../agent/memory";
 
-export type AgentWsData = {
+export type AgentWsData = { id: number };
+
+type ConnState = {
   messages: Messages;
   busy: boolean;
+  abort: AbortController | null;
 };
+
+let nextId = 1;
+const state = new Map<number, ConnState>();
 
 const SYSTEM_PROMPT = (notes: string) => `You are a concise, friendly assistant served over a web UI.
 You have tools: think, get_time, calculator, read_file, remember/recall/list_memories/forget, delegate.
@@ -29,15 +35,23 @@ export async function buildInitialMessages(): Promise<Messages> {
   return [{ role: "system", content: SYSTEM_PROMPT(notes) }];
 }
 
+export const newAgentWsData = (): AgentWsData => ({ id: nextId++ });
+
 export function makeAgentWsHandler() {
   return {
     async open(ws: ServerWebSocket<AgentWsData>) {
-      ws.data.messages = await buildInitialMessages();
-      ws.data.busy = false;
+      state.set(ws.data.id, {
+        messages: await buildInitialMessages(),
+        busy: false,
+        abort: null,
+      });
       ws.send(JSON.stringify({ type: "ready" }));
     },
 
     async message(ws: ServerWebSocket<AgentWsData>, raw: string | Buffer) {
+      const s = state.get(ws.data.id);
+      if (!s) return;
+
       let parsed: { type: string; content?: string };
       try {
         parsed = JSON.parse(raw.toString());
@@ -47,22 +61,34 @@ export function makeAgentWsHandler() {
       }
 
       if (parsed.type === "reset") {
-        ws.data.messages = await buildInitialMessages();
+        s.abort?.abort();
+        s.messages = await buildInitialMessages();
         ws.send(JSON.stringify({ type: "reset_ok" }));
         return;
       }
 
-      if (parsed.type !== "user" || !parsed.content) {
-        ws.send(JSON.stringify({ type: "error", message: "expected {type:'user',content:string}" }));
+      if (parsed.type === "cancel") {
+        s.abort?.abort();
         return;
       }
 
-      if (ws.data.busy) {
+      if (parsed.type !== "user" || !parsed.content) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: "expected {type:'user',content:string}",
+          }),
+        );
+        return;
+      }
+
+      if (s.busy) {
         ws.send(JSON.stringify({ type: "error", message: "agent is busy" }));
         return;
       }
 
-      ws.data.busy = true;
+      s.busy = true;
+      s.abort = new AbortController();
       const emit = (e: AgentEvent) => {
         try {
           ws.send(JSON.stringify(e));
@@ -71,25 +97,30 @@ export function makeAgentWsHandler() {
         }
       };
 
-      try {
-        await runAgent({
-          messages: ws.data.messages,
-          userPrompt: parsed.content,
-          emit,
+      // Fire-and-forget: don't block the handler so subsequent messages
+      // (e.g. "cancel") are processed in parallel.
+      runAgent({
+        messages: s.messages,
+        userPrompt: parsed.content,
+        emit,
+        signal: s.abort.signal,
+      })
+        .then(() => ws.send(JSON.stringify({ type: "done" })))
+        .catch((err) =>
+          ws.send(
+            JSON.stringify({ type: "error", message: (err as Error).message }),
+          ),
+        )
+        .finally(() => {
+          s.busy = false;
+          s.abort = null;
         });
-        ws.send(JSON.stringify({ type: "done" }));
-      } catch (err) {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            message: (err as Error).message,
-          }),
-        );
-      } finally {
-        ws.data.busy = false;
-      }
     },
 
-    close(_ws: ServerWebSocket<AgentWsData>) {},
+    close(ws: ServerWebSocket<AgentWsData>) {
+      const s = state.get(ws.data.id);
+      s?.abort?.abort();
+      state.delete(ws.data.id);
+    },
   };
 }

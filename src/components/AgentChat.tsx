@@ -9,6 +9,7 @@ import {
   Hammer,
   RotateCcw,
   Sparkles,
+  Square,
   Terminal,
   User,
   Zap,
@@ -18,6 +19,7 @@ type AgentEvent =
   | { type: "ready" }
   | { type: "reset_ok" }
   | { type: "done" }
+  | { type: "cancelled"; depth: number }
   | { type: "step_start"; step: number; depth: number; model: string }
   | { type: "delta"; text: string; depth: number }
   | { type: "tool_call"; id: string; name: string; args: string; depth: number }
@@ -114,6 +116,17 @@ export function AgentChat() {
         case "done":
           setBusy(false);
           return next;
+        case "cancelled":
+          setBusy(false);
+          return [
+            ...next,
+            {
+              id: nextId(),
+              kind: "system",
+              text: "Cancelled",
+              tone: "info",
+            },
+          ];
         case "step_start":
           return [
             ...next,
@@ -226,10 +239,14 @@ export function AgentChat() {
     wsRef.current?.send(JSON.stringify({ type: "reset" }));
   }
 
+  function cancel() {
+    wsRef.current?.send(JSON.stringify({ type: "cancel" }));
+  }
+
   const isEmpty = entries.filter((e) => e.kind !== "system").length === 0;
 
   return (
-    <div className="flex flex-col h-screen bg-background text-foreground">
+    <div className="flex flex-col h-screen text-foreground">
       <Header
         connected={connected}
         busy={busy}
@@ -263,7 +280,7 @@ export function AgentChat() {
         value={input}
         onChange={setInput}
         onSend={send}
-        disabled={busy || !connected}
+        onCancel={cancel}
         connected={connected}
         busy={busy}
       />
@@ -283,7 +300,7 @@ function Header({
   onReset: () => void;
 }) {
   return (
-    <header className="sticky top-0 z-10 backdrop-blur-md bg-background/70 border-b border-border">
+    <header className="sticky top-0 z-10 backdrop-blur-md bg-white/[0.02] border-b border-border">
       <div className="max-w-4xl mx-auto px-4 h-14 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <div className="w-7 h-7 rounded-md bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center">
@@ -334,7 +351,7 @@ function EmptyState({ onPick }: { onPick: (text: string) => void }) {
     "Use a subagent to count runtime dependencies",
   ];
   return (
-    <div className="h-full flex flex-col items-center justify-center px-4 text-center">
+    <div className="h-full max-w-4xl mx-auto flex flex-col items-center justify-center px-4 text-center">
       <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center mb-4 shadow-lg shadow-fuchsia-500/20">
         <Sparkles className="w-7 h-7 text-white" />
       </div>
@@ -345,7 +362,7 @@ function EmptyState({ onPick }: { onPick: (text: string) => void }) {
         I have tools for time, math, file reading, persistent memory, and can
         delegate to subagents.
       </p>
-      <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-xl w-full">
+      <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
         {examples.map((ex) => (
           <button
             key={ex}
@@ -583,7 +600,7 @@ const Composer = function Composer({
   value,
   onChange,
   onSend,
-  disabled,
+  onCancel,
   connected,
   busy,
 }: {
@@ -591,12 +608,13 @@ const Composer = function Composer({
   value: string;
   onChange: (v: string) => void;
   onSend: () => void;
-  disabled: boolean;
+  onCancel: () => void;
   connected: boolean;
   busy: boolean;
 }) {
+  const disabled = busy || !connected;
   return (
-    <div className="border-t border-border bg-background/70 backdrop-blur-md">
+    <div className="border-t border-border bg-white/[0.02] backdrop-blur-md">
       <div className="max-w-4xl mx-auto px-4 py-4">
         <div className="relative flex items-end rounded-2xl border border-border bg-muted/20 focus-within:border-foreground/30 focus-within:bg-muted/30 transition-colors shadow-sm">
           <Terminal className="w-4 h-4 text-muted-foreground absolute left-3 bottom-3.5 pointer-events-none" />
@@ -621,14 +639,24 @@ const Composer = function Composer({
             rows={1}
             className="flex-1 bg-transparent resize-none pl-10 pr-12 py-3 text-sm leading-relaxed focus:outline-none placeholder:text-muted-foreground disabled:opacity-50"
           />
-          <button
-            onClick={onSend}
-            disabled={disabled || !value.trim()}
-            className="absolute right-2 bottom-2 w-8 h-8 rounded-lg bg-foreground text-background flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90 transition-opacity"
-            title="Send (Enter)"
-          >
-            <CornerDownLeft className="w-3.5 h-3.5" />
-          </button>
+          {busy ? (
+            <button
+              onClick={onCancel}
+              className="absolute right-2 bottom-2 w-8 h-8 rounded-lg bg-rose-500 text-white flex items-center justify-center hover:bg-rose-600 transition-colors"
+              title="Stop"
+            >
+              <Square className="w-3 h-3 fill-current" />
+            </button>
+          ) : (
+            <button
+              onClick={onSend}
+              disabled={disabled || !value.trim()}
+              className="absolute right-2 bottom-2 w-8 h-8 rounded-lg bg-foreground text-background flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90 transition-opacity"
+              title="Send (Enter)"
+            >
+              <CornerDownLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
         <p className="text-[10px] text-muted-foreground/60 text-center mt-2 font-mono">
           streaming via WebSocket · OpenRouter · expand tool calls for details
