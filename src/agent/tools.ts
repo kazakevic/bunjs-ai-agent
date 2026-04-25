@@ -59,6 +59,28 @@ const taskTools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
   {
     type: "function",
     function: {
+      name: "delegate",
+      description:
+        "Delegate a self-contained subtask to a fresh subagent. Useful when a subtask needs many tool calls or reads that would clutter your context. The subagent runs the same tools but in an isolated conversation; you only get back its final answer. Be specific in the task — the subagent has no memory of this conversation.",
+      parameters: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description: "Self-contained instructions for the subagent.",
+          },
+          focus: {
+            type: "string",
+            description: "Optional one-line role/persona override for the subagent.",
+          },
+        },
+        required: ["task"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "read_file",
       description:
         "Reads a UTF-8 text file from the project. Path is relative to the project root.",
