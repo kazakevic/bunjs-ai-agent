@@ -12,6 +12,7 @@ type ConnState = {
   messages: Messages;
   busy: boolean;
   abort: AbortController | null;
+  ready: Promise<void>;
 };
 
 let nextId = 1;
@@ -35,22 +36,31 @@ export async function buildInitialMessages(): Promise<Messages> {
   return [{ role: "system", content: SYSTEM_PROMPT(notes) }];
 }
 
-export const newAgentWsData = (): AgentWsData => ({ id: nextId++ });
+export function newAgentWsData(): AgentWsData {
+  const id = nextId++;
+  // Set state synchronously at upgrade time so subsequent messages always
+  // find it. Message-loading happens asynchronously; gated on `ready`.
+  const messages: Messages = [];
+  const ready = buildInitialMessages().then((init) => {
+    messages.push(...init);
+  });
+  state.set(id, { messages, busy: false, abort: null, ready });
+  return { id };
+}
 
 export function makeAgentWsHandler() {
   return {
     async open(ws: ServerWebSocket<AgentWsData>) {
-      state.set(ws.data.id, {
-        messages: await buildInitialMessages(),
-        busy: false,
-        abort: null,
-      });
+      const s = state.get(ws.data.id);
+      if (!s) return;
+      await s.ready;
       ws.send(JSON.stringify({ type: "ready" }));
     },
 
     async message(ws: ServerWebSocket<AgentWsData>, raw: string | Buffer) {
       const s = state.get(ws.data.id);
       if (!s) return;
+      await s.ready;
 
       let parsed: { type: string; content?: string };
       try {
@@ -62,13 +72,22 @@ export function makeAgentWsHandler() {
 
       if (parsed.type === "reset") {
         s.abort?.abort();
-        s.messages = await buildInitialMessages();
+        const init = await buildInitialMessages();
+        s.messages.length = 0;
+        s.messages.push(...init);
         ws.send(JSON.stringify({ type: "reset_ok" }));
         return;
       }
 
       if (parsed.type === "cancel") {
         s.abort?.abort();
+        return;
+      }
+
+      if (parsed.type === "inspect") {
+        ws.send(
+          JSON.stringify({ type: "snapshot", messages: s.messages }),
+        );
         return;
       }
 
