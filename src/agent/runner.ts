@@ -9,12 +9,35 @@ const client = new OpenAI({
 export const MODEL = process.env.AGENT_MODEL ?? "anthropic/claude-sonnet-4.5";
 export const MAX_STEPS = 10;
 export const MAX_DEPTH = 3;
+export const REASONING_EFFORT = process.env.AGENT_REASONING as
+  | "low"
+  | "medium"
+  | "high"
+  | undefined;
+
+// Compaction kicks in when estimated tokens in messages[] exceed this.
+// chars/4 is a rough proxy for tokens (good enough within 20%).
+export const COMPACT_THRESHOLD_TOKENS = Number(
+  process.env.AGENT_COMPACT_THRESHOLD ?? 6000,
+);
+// How many of the most recent messages to keep verbatim after compaction.
+export const COMPACT_KEEP_RECENT = Number(
+  process.env.AGENT_COMPACT_KEEP_RECENT ?? 6,
+);
 
 export type Messages = OpenAI.Chat.Completions.ChatCompletionMessageParam[];
 
 export type AgentEvent =
   | { type: "cancelled"; depth: number }
   | { type: "step_start"; step: number; depth: number; model: string }
+  | { type: "reasoning_delta"; text: string; depth: number }
+  | {
+      type: "compaction";
+      before: number;
+      after: number;
+      summary: string;
+      depth: number;
+    }
   | { type: "delta"; text: string; depth: number }
   | {
       type: "tool_call";
@@ -34,6 +57,74 @@ export type AgentEvent =
 
 export type Emit = (e: AgentEvent) => void;
 
+function estimateTokens(messages: Messages): number {
+  let chars = 0;
+  for (const m of messages) chars += JSON.stringify(m).length;
+  return Math.ceil(chars / 4);
+}
+
+async function compactMessages(
+  messages: Messages,
+  signal?: AbortSignal,
+): Promise<{ summary: string; newMessages: Messages } | null> {
+  // Layout: [system, ...older, ...recent]
+  // We summarize `older` and keep system + summary + recent verbatim.
+  if (messages.length <= COMPACT_KEEP_RECENT + 1) return null;
+
+  const system = messages[0];
+  const recent = messages.slice(-COMPACT_KEEP_RECENT);
+  const older = messages.slice(1, messages.length - COMPACT_KEEP_RECENT);
+  if (older.length === 0) return null;
+
+  const transcript = older
+    .map((m) => {
+      if (m.role === "user")
+        return `USER: ${typeof m.content === "string" ? m.content : ""}`;
+      if (m.role === "assistant") {
+        const text =
+          typeof m.content === "string" ? m.content : "";
+        const calls = (m as { tool_calls?: { function: { name: string; arguments: string } }[] })
+          .tool_calls
+          ?.map((c) => `${c.function.name}(${c.function.arguments})`)
+          .join(", ");
+        return `ASSISTANT: ${text}${calls ? ` [called: ${calls}]` : ""}`;
+      }
+      if (m.role === "tool")
+        return `TOOL_RESULT: ${typeof m.content === "string" ? m.content.slice(0, 500) : ""}`;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  const completion = await client.chat.completions.create(
+    {
+      model: MODEL,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You compress conversation history into a brief, structured note. Capture: what the user asked, what tools were called and what they returned (key facts only), what was decided, and any open threads. Be terse and information-dense — bullets, not prose. No filler.",
+        },
+        {
+          role: "user",
+          content: `Compress this conversation slice into context notes (under 250 words):\n\n${transcript}`,
+        },
+      ],
+    },
+    { signal },
+  );
+
+  const summary = completion.choices[0]?.message?.content ?? "";
+  if (!summary) return null;
+
+  const summaryMessage: Messages[number] = {
+    role: "system",
+    content: `Earlier conversation (compacted summary):\n${summary}`,
+  };
+
+  return { summary, newMessages: [system, summaryMessage, ...recent] };
+}
+
 export async function runAgent(opts: {
   messages: Messages;
   userPrompt: string;
@@ -51,6 +142,28 @@ export async function runAgent(opts: {
       emit({ type: "cancelled", depth });
       return "[cancelled]";
     }
+
+    // Compact if context is growing too large (root agent only — subagents
+    // are short-lived and don't benefit).
+    if (depth === 0) {
+      const before = estimateTokens(messages);
+      if (before > COMPACT_THRESHOLD_TOKENS) {
+        const result = await compactMessages(messages, signal);
+        if (result) {
+          messages.length = 0;
+          messages.push(...result.newMessages);
+          const after = estimateTokens(messages);
+          emit({
+            type: "compaction",
+            before,
+            after,
+            summary: result.summary,
+            depth,
+          });
+        }
+      }
+    }
+
     emit({ type: "step_start", step, depth, model: MODEL });
 
     const stream = await client.chat.completions.create(
@@ -60,7 +173,10 @@ export async function runAgent(opts: {
         messages,
         stream: true,
         stream_options: { include_usage: true },
-      },
+        ...(REASONING_EFFORT && {
+          reasoning: { effort: REASONING_EFFORT },
+        }),
+      } as Parameters<typeof client.chat.completions.create>[0],
       { signal },
     );
 
@@ -83,6 +199,15 @@ export async function runAgent(opts: {
       if (delta?.content) {
         content += delta.content;
         emit({ type: "delta", text: delta.content, depth });
+      }
+
+      // Reasoning tokens (OpenRouter unified field, not in OpenAI types yet)
+      const reasoningText =
+        (delta as { reasoning?: string } | undefined)?.reasoning ??
+        (delta as { reasoning_content?: string } | undefined)
+          ?.reasoning_content;
+      if (reasoningText) {
+        emit({ type: "reasoning_delta", text: reasoningText, depth });
       }
 
       for (const tcDelta of delta?.tool_calls ?? []) {
@@ -125,39 +250,48 @@ export async function runAgent(opts: {
       return content;
     }
 
-    for (const call of assembled.tool_calls) {
-      if (call.type !== "function") continue;
-      if (signal?.aborted) {
-        emit({ type: "cancelled", depth });
-        return "[cancelled]";
-      }
-      const args = JSON.parse(call.function.arguments || "{}");
-      emit({
-        type: "tool_call",
-        id: call.id,
-        name: call.function.name,
-        args: call.function.arguments,
-        depth,
-      });
+    if (signal?.aborted) {
+      emit({ type: "cancelled", depth });
+      return "[cancelled]";
+    }
 
-      let result: string;
-      if (call.function.name === "delegate") {
-        result = await runSubagent(
-          String(args.task ?? ""),
-          args.focus ? String(args.focus) : undefined,
+    // Run all tool calls in parallel. The model can emit multiple tool_calls
+    // in one assistant message — running them concurrently massively speeds
+    // up multi-tool turns (especially when subagents are involved).
+    const results = await Promise.all(
+      assembled.tool_calls.map(async (call) => {
+        if (call.type !== "function") return null;
+        const args = JSON.parse(call.function.arguments || "{}");
+        emit({
+          type: "tool_call",
+          id: call.id,
+          name: call.function.name,
+          args: call.function.arguments,
           depth,
-          emit,
-          signal,
-        );
-      } else {
-        result = await runTool(call.function.name, args);
-      }
+        });
+        const result =
+          call.function.name === "delegate"
+            ? await runSubagent(
+                String(args.task ?? ""),
+                args.focus ? String(args.focus) : undefined,
+                depth,
+                emit,
+                signal,
+              )
+            : await runTool(call.function.name, args);
+        emit({ type: "tool_result", id: call.id, result, depth });
+        return { id: call.id, result };
+      }),
+    );
 
-      emit({ type: "tool_result", id: call.id, result, depth });
+    // Push tool result messages in the same order the tool_calls appeared
+    // (required by the API — tool_call_ids must match assistant message order).
+    for (const r of results) {
+      if (!r) continue;
       messages.push({
         role: "tool",
-        tool_call_id: call.id,
-        content: result,
+        tool_call_id: r.id,
+        content: r.result,
       });
     }
   }

@@ -7,20 +7,39 @@ import {
   CornerDownLeft,
   GitBranch,
   Hammer,
+  Layers,
+  PanelRight,
   RotateCcw,
   Sparkles,
   Square,
   Terminal,
   User,
+  X,
   Zap,
 } from "lucide-react";
+
+type WireMessage = {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+  tool_call_id?: string;
+};
 
 type AgentEvent =
   | { type: "ready" }
   | { type: "reset_ok" }
   | { type: "done" }
+  | { type: "snapshot"; messages: WireMessage[] }
   | { type: "cancelled"; depth: number }
   | { type: "step_start"; step: number; depth: number; model: string }
+  | { type: "reasoning_delta"; text: string; depth: number }
+  | {
+      type: "compaction";
+      before: number;
+      after: number;
+      summary: string;
+      depth: number;
+    }
   | { type: "delta"; text: string; depth: number }
   | { type: "tool_call"; id: string; name: string; args: string; depth: number }
   | { type: "tool_result"; id: string; result: string; depth: number }
@@ -58,9 +77,23 @@ type Entry =
       result?: string;
       depth: number;
     }
+  | {
+      id: string;
+      kind: "reasoning";
+      text: string;
+      depth: number;
+      streaming: boolean;
+    }
   | { id: string; kind: "subagent_start"; task: string; depth: number }
   | { id: string; kind: "subagent_end"; depth: number }
   | { id: string; kind: "step"; step: number; depth: number; model: string }
+  | {
+      id: string;
+      kind: "compaction";
+      before: number;
+      after: number;
+      summary: string;
+    }
   | { id: string; kind: "system"; text: string; tone: "info" | "error" };
 
 let _id = 0;
@@ -72,6 +105,8 @@ export function AgentChat() {
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tokens, setTokens] = useState(0);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [snapshot, setSnapshot] = useState<WireMessage[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -115,6 +150,11 @@ export function AgentChat() {
           ];
         case "done":
           setBusy(false);
+          // auto-refresh debug panel after each turn if open
+          requestSnapshot();
+          return next;
+        case "snapshot":
+          setSnapshot(e.messages);
           return next;
         case "cancelled":
           setBusy(false);
@@ -160,10 +200,43 @@ export function AgentChat() {
             },
           ];
         }
-        case "assistant_done": {
+        case "reasoning_delta": {
           const last = next[next.length - 1];
-          if (last && last.kind === "assistant" && last.streaming) {
-            next[next.length - 1] = { ...last, streaming: false };
+          if (
+            last &&
+            last.kind === "reasoning" &&
+            last.streaming &&
+            last.depth === e.depth
+          ) {
+            next[next.length - 1] = { ...last, text: last.text + e.text };
+            return next;
+          }
+          return [
+            ...next,
+            {
+              id: nextId(),
+              kind: "reasoning",
+              text: e.text,
+              depth: e.depth,
+              streaming: true,
+            },
+          ];
+        }
+        case "assistant_done": {
+          // close any still-streaming reasoning + assistant rows
+          for (let i = next.length - 1; i >= 0; i--) {
+            const ent = next[i];
+            if (ent.kind === "assistant" && ent.streaming) {
+              next[i] = { ...ent, streaming: false };
+              break;
+            }
+          }
+          for (let i = next.length - 1; i >= 0; i--) {
+            const ent = next[i];
+            if (ent.kind === "reasoning" && ent.streaming) {
+              next[i] = { ...ent, streaming: false };
+              break;
+            }
           }
           return next;
         }
@@ -203,6 +276,17 @@ export function AgentChat() {
         case "usage":
           setTokens((t) => t + e.usage.total_tokens);
           return next;
+        case "compaction":
+          return [
+            ...next,
+            {
+              id: nextId(),
+              kind: "compaction",
+              before: e.before,
+              after: e.after,
+              summary: e.summary,
+            },
+          ];
         case "final":
           return next;
         case "limit":
@@ -243,6 +327,15 @@ export function AgentChat() {
     wsRef.current?.send(JSON.stringify({ type: "cancel" }));
   }
 
+  function requestSnapshot() {
+    wsRef.current?.send(JSON.stringify({ type: "inspect" }));
+  }
+
+  function toggleDebug() {
+    if (!debugOpen) requestSnapshot();
+    setDebugOpen((o) => !o);
+  }
+
   const isEmpty = entries.filter((e) => e.kind !== "system").length === 0;
 
   return (
@@ -252,6 +345,8 @@ export function AgentChat() {
         busy={busy}
         tokens={tokens}
         onReset={reset}
+        onToggleDebug={toggleDebug}
+        debugOpen={debugOpen}
       />
 
       <div
@@ -284,6 +379,14 @@ export function AgentChat() {
         connected={connected}
         busy={busy}
       />
+
+      {debugOpen && (
+        <DebugDrawer
+          messages={snapshot}
+          onRefresh={requestSnapshot}
+          onClose={() => setDebugOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -293,11 +396,15 @@ function Header({
   busy,
   tokens,
   onReset,
+  onToggleDebug,
+  debugOpen,
 }: {
   connected: boolean;
   busy: boolean;
   tokens: number;
   onReset: () => void;
+  onToggleDebug: () => void;
+  debugOpen: boolean;
 }) {
   return (
     <header className="sticky top-0 z-10 backdrop-blur-md bg-white/[0.02] border-b border-border">
@@ -330,6 +437,18 @@ function Header({
                 : "bg-rose-400"
             }`}
           />
+          <button
+            onClick={onToggleDebug}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium border transition-colors ${
+              debugOpen
+                ? "border-violet-500/40 bg-violet-500/10 text-violet-200"
+                : "border-border text-muted-foreground hover:text-foreground hover:bg-muted/50"
+            }`}
+            title="Inspect messages[] (the model's view)"
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+            messages
+          </button>
           <button
             onClick={onReset}
             className="text-muted-foreground hover:text-foreground p-1.5 rounded-md hover:bg-muted/50 transition-colors"
@@ -447,6 +566,10 @@ function EntryRow({ entry }: { entry: Entry }) {
     return <ToolCallRow entry={entry} />;
   }
 
+  if (entry.kind === "reasoning") {
+    return <ReasoningRow entry={entry} />;
+  }
+
   if (entry.kind === "step") {
     return (
       <div className="flex items-center gap-2">
@@ -494,6 +617,10 @@ function EntryRow({ entry }: { entry: Entry }) {
     );
   }
 
+  if (entry.kind === "compaction") {
+    return <CompactionRow entry={entry} />;
+  }
+
   if (entry.kind === "system") {
     return (
       <div
@@ -507,6 +634,89 @@ function EntryRow({ entry }: { entry: Entry }) {
   }
 
   return null;
+}
+
+function ReasoningRow({
+  entry,
+}: {
+  entry: Extract<Entry, { kind: "reasoning" }>;
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="flex animate-in fade-in slide-in-from-bottom-1 duration-300">
+      <DepthRail depth={entry.depth} />
+      <div className="flex-1 min-w-0">
+        <button
+          onClick={() => setOpen((o) => !o)}
+          className="w-full text-left group"
+        >
+          <div className="flex items-center gap-2 text-xs rounded-lg border border-violet-500/20 bg-violet-500/5 hover:bg-violet-500/10 px-3 py-2 transition-colors">
+            {open ? (
+              <ChevronDown className="w-3.5 h-3.5 text-violet-300/70 flex-shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-violet-300/70 flex-shrink-0" />
+            )}
+            <Brain className="w-3.5 h-3.5 text-violet-300 flex-shrink-0" />
+            <span className="text-violet-200 font-medium">
+              thinking
+            </span>
+            {entry.streaming && (
+              <span className="text-[10px] text-violet-300/60 italic">
+                streaming…
+              </span>
+            )}
+          </div>
+        </button>
+        {open && (
+          <div className="mt-1.5 ml-5 pl-3 border-l-2 border-violet-500/20 text-xs text-muted-foreground/80 italic whitespace-pre-wrap leading-relaxed font-mono animate-in fade-in slide-in-from-top-1 duration-200">
+            {entry.text}
+            {entry.streaming && (
+              <span className="inline-block w-1 h-3 ml-0.5 align-text-bottom bg-violet-300/60 animate-pulse" />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CompactionRow({
+  entry,
+}: {
+  entry: Extract<Entry, { kind: "compaction" }>;
+}) {
+  const [open, setOpen] = useState(false);
+  const saved = entry.before - entry.after;
+  const pct = Math.round((saved / entry.before) * 100);
+  return (
+    <div className="my-3 animate-in fade-in slide-in-from-bottom-1 duration-300">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="w-full text-left group"
+      >
+        <div className="flex items-center gap-2 text-xs rounded-lg border border-amber-500/20 bg-amber-500/5 hover:bg-amber-500/10 px-3 py-2 transition-colors">
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 text-amber-300/70 flex-shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-amber-300/70 flex-shrink-0" />
+          )}
+          <Layers className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
+          <span className="text-amber-200 font-medium">
+            context compacted
+          </span>
+          <span className="text-amber-300/70 font-mono">
+            {entry.before.toLocaleString()} → {entry.after.toLocaleString()} tokens
+            <span className="ml-1 opacity-70">(−{pct}%)</span>
+          </span>
+        </div>
+      </button>
+      {open && (
+        <div className="mt-1.5 ml-5 pl-3 border-l-2 border-amber-500/20 text-xs text-muted-foreground/80 whitespace-pre-wrap leading-relaxed font-mono animate-in fade-in slide-in-from-top-1 duration-200">
+          {entry.summary}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ToolCallRow({
@@ -665,3 +875,110 @@ const Composer = function Composer({
     </div>
   );
 };
+
+function DebugDrawer({
+  messages,
+  onRefresh,
+  onClose,
+}: {
+  messages: WireMessage[];
+  onRefresh: () => void;
+  onClose: () => void;
+}) {
+  const totalChars = messages.reduce(
+    (n, m) => n + JSON.stringify(m).length,
+    0,
+  );
+  const estTokens = Math.ceil(totalChars / 4);
+
+  return (
+    <div className="fixed inset-y-0 right-0 w-[420px] max-w-full z-20 bg-zinc-950/95 backdrop-blur-md border-l border-border flex flex-col animate-in slide-in-from-right duration-200">
+      <div className="px-4 h-14 border-b border-border flex items-center justify-between flex-shrink-0">
+        <div>
+          <div className="text-sm font-semibold">messages[]</div>
+          <div className="text-[10px] text-muted-foreground font-mono">
+            {messages.length} entries · ~{estTokens.toLocaleString()} tokens
+          </div>
+        </div>
+        <div className="flex gap-1">
+          <button
+            onClick={onRefresh}
+            className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
+            title="Refresh"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
+            title="Close"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2">
+        {messages.length === 0 ? (
+          <div className="text-xs text-muted-foreground italic px-1">
+            no snapshot yet — click refresh
+          </div>
+        ) : (
+          messages.map((m, i) => <DebugMessage key={i} index={i} msg={m} />)
+        )}
+      </div>
+    </div>
+  );
+}
+
+const ROLE_STYLE: Record<string, string> = {
+  system: "border-blue-500/30 bg-blue-500/5 text-blue-200",
+  user: "border-cyan-500/30 bg-cyan-500/5 text-cyan-100",
+  assistant: "border-violet-500/30 bg-violet-500/5 text-violet-100",
+  tool: "border-emerald-500/30 bg-emerald-500/5 text-emerald-100",
+};
+
+function DebugMessage({ index, msg }: { index: number; msg: WireMessage }) {
+  const [open, setOpen] = useState(false);
+  const style = ROLE_STYLE[msg.role] ?? "border-border bg-muted/20";
+
+  const preview = (() => {
+    if (typeof msg.content === "string" && msg.content) {
+      return msg.content.length > 80
+        ? msg.content.slice(0, 80) + "…"
+        : msg.content;
+    }
+    if (msg.tool_calls?.length) {
+      return msg.tool_calls.map((c) => c.function.name).join(", ");
+    }
+    if (msg.role === "tool") return "(tool result)";
+    return "(empty)";
+  })();
+
+  return (
+    <div className={`rounded border ${style}`}>
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="w-full text-left px-2 py-1.5 flex items-center gap-2"
+      >
+        {open ? (
+          <ChevronDown className="w-3 h-3 flex-shrink-0 opacity-60" />
+        ) : (
+          <ChevronRight className="w-3 h-3 flex-shrink-0 opacity-60" />
+        )}
+        <span className="text-[10px] font-mono opacity-60 flex-shrink-0">
+          [{index}]
+        </span>
+        <span className="text-[10px] font-mono uppercase tracking-wider opacity-90 flex-shrink-0">
+          {msg.role}
+        </span>
+        <span className="text-xs truncate opacity-80">{preview}</span>
+      </button>
+      {open && (
+        <pre className="px-3 pb-2 text-[11px] font-mono whitespace-pre-wrap break-words leading-relaxed border-t border-current/10 pt-2 opacity-90">
+          {JSON.stringify(msg, null, 2)}
+        </pre>
+      )}
+    </div>
+  );
+}
